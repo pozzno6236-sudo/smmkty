@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -7,22 +8,24 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 # ================= ព័ត៌មានរបស់អ្នក =================
-BOT_TOKEN = "9226316223:AAFj1HN4iH5LddqoTzcfec2J8cP-JBAPsTI"
-LOG_GROUP_ID = -1005994810341
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9226316223:AAFj1HN4iH5LddqoTzcfec2J8cP-JBAPsTI")
+LOG_CHANNEL_ID = int(os.environ.get("LOG_CHANNEL_ID", "-1005994810341"))
 
-SMM_API_KEY = "e0b6d19af773289119188d2fd7cd785e"
+SMM_API_KEY = os.environ.get("SMM_API_KEY", "e0b6d19af773289119188d2fd7cd785e")
 SMM_API_URL = "https://khmer-smm.com/api/v2"
 
-BAKONG_TOKEN = (
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJkYXRhIjp7ImlkIjoiYmEzNDdkNWU3ZDFjNDEyYyJ9LCJpYXQiOjE3OTU2MDY0NTIsImV4cCI6MTgwMzM4MjQ1Mn0.cGncMhUwoMKh_Ng3eGwt11KwGsghqLoNlgTqFxvhxcA"
+BAKONG_TOKEN = os.environ.get(
+    "BAKONG_TOKEN",
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJkYXRhIjp7ImlkIjoiYmEzNDdkNWU3ZDFjNDEyYyJ9LCJpYXQiOjE3OTU2MDY0NTIsImV4cCI6MTgwMzM4MjQ1Mn0.cGncMhUwoMKh_Ng3eGwt11KwGsghqLoNlgTqFxvhxcA",
 )
 BAKONG_CHECK_MD5_URL = "https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5"
 
 # ព័ត៌មានគណនី Bakong / ABA សម្រាប់បង្កើត Dynamic KHQR (USD)
 BAKONG_ACCOUNT_ID = "abaakhppxxx@abaa"
-BAKONG_ACCOUNT_NO = "010765908"  # បើស្កេន USD មិនដើរ សាកប្តូរទៅ "010765904"
+BAKONG_ACCOUNT_NO = "010765908"
 BAKONG_BANK_NAME = "ABA Bank"
 MERCHANT_NAME = "BROSNO PHON"
 MERCHANT_CITY = "Phnom Penh"
@@ -111,6 +114,31 @@ with db_lock:
     conn.commit()
 
 
+# ================= WEB SERVER FOR UPTIMEROBOT =================
+class KeepAliveHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"SMM Bot is alive!")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_web_server():
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(("0.0.0.0", port), KeepAliveHandler)
+    print(f"Keep-alive web server listening on port {port}")
+    server.serve_forever()
+# ==============================================================
+
+
 # ================= DYNAMIC KHQR GENERATOR (USD) =================
 def _tlv(tag: str, value: str) -> str:
     return f"{tag}{len(value):02d}{value}"
@@ -129,12 +157,9 @@ def _crc16_ccitt(data: str) -> str:
 
 
 def generate_dynamic_khqr_usd(amount: float, bill_number: str):
-    """
-    បង្កើត Dynamic KHQR (USD) ត្រឹមត្រូវតាមស្តង់ដារ Bakong (មាន Tag 99 Timestamp)
-    """
     amt_str = f"{amount:.2f}"
     now_ms = int(time.time() * 1000)
-    exp_ms = now_ms + (3 * 60 * 1000)  # ផុតកំណត់ក្នុងរយៈពេល 3 នាទី
+    exp_ms = now_ms + (3 * 60 * 1000)
 
     tag29_val = (
         _tlv("00", BAKONG_ACCOUNT_ID)
@@ -145,18 +170,18 @@ def generate_dynamic_khqr_usd(amount: float, bill_number: str):
     tag99_val = _tlv("00", str(now_ms)) + _tlv("01", str(exp_ms))
 
     payload = (
-        _tlv("00", "01")           # Payload Format Indicator
-        + _tlv("01", "12")         # 12 = Dynamic QR
-        + _tlv("29", tag29_val)    # Individual Bakong Account Info
-        + _tlv("52", "5999")       # Merchant Category Code
-        + _tlv("53", "840")        # 840 = USD
-        + _tlv("54", amt_str)      # Transaction Amount
-        + _tlv("58", "KH")         # Country Code
+        _tlv("00", "01")
+        + _tlv("01", "12")
+        + _tlv("29", tag29_val)
+        + _tlv("52", "5999")
+        + _tlv("53", "840")
+        + _tlv("54", amt_str)
+        + _tlv("58", "KH")
         + _tlv("59", MERCHANT_NAME)
         + _tlv("60", MERCHANT_CITY)
-        + _tlv("62", tag62_val)    # Bill Number
-        + _tlv("99", tag99_val)    # Timestamp (ចាំបាច់សម្រាប់ Dynamic KHQR)
-        + "6304"                   # CRC Tag & Length
+        + _tlv("62", tag62_val)
+        + _tlv("99", tag99_val)
+        + "6304"
     )
     khqr_str = payload + _crc16_ccitt(payload)
     md5_hash = hashlib.md5(khqr_str.encode("utf-8")).hexdigest()
@@ -290,6 +315,20 @@ def send_msg(chat_id, text: str, reply_markup=None):
         "reply_markup": json.dumps(reply_markup if reply_markup is not None else main_reply_kb()),
     }
     return tg_call("sendMessage", payload)
+
+
+def send_channel_log(text: str):
+    try:
+        tg_call(
+            "sendMessage",
+            {
+                "chat_id": LOG_CHANNEL_ID,
+                "text": text,
+                "parse_mode": "HTML",
+            },
+        )
+    except Exception as e:
+        print("Channel log error:", e)
 
 
 def send_photo_url(chat_id, photo_url: str, caption: str = ""):
@@ -433,12 +472,11 @@ def auto_watch_deposit(uid: int, uname: str, deposit_id: int, amount: float, md5
                 f"• ទឹកប្រាក់បានចូល៖ <b>+${amount:.2f}</b>\n"
                 f"• សមតុល្យបច្ចុប្បន្ន៖ <b>${new_bal:.2f}</b>",
             )
-            send_msg(
-                LOG_GROUP_ID,
+            send_channel_log(
                 f"💳 <b>AUTO DEPOSIT #{deposit_id}</b>\n"
                 f"• User ID: <code>{uid}</code> (@{uname})\n"
                 f"• Amount: <b>+${amount:.2f}</b>\n"
-                f"• Balance: <b>${new_bal:.2f}</b>",
+                f"• Balance: <b>${new_bal:.2f}</b>"
             )
             return
 
@@ -514,7 +552,6 @@ def handle_message(msg: dict):
         )
         return
 
-    # ១. ប៊ូតុងគណនី
     if text == BTN_ACCOUNT:
         set_state(uid, None, {})
         send_msg(
@@ -527,7 +564,6 @@ def handle_message(msg: dict):
         )
         return
 
-    # ២. ប៊ូតុងសេវាកម្ម -> បែងចែកដាច់ TikTok vs Facebook
     if text == BTN_SERVICES:
         set_state(uid, "choosing_platform", {})
         send_msg(
@@ -582,7 +618,6 @@ def handle_message(msg: dict):
             )
             return
 
-    # ដំណាក់កាលបញ្ជាទិញ
     if step == "waiting_link":
         temp["link"] = text
         set_state(uid, "waiting_quantity", temp)
@@ -648,22 +683,19 @@ def handle_message(msg: dict):
                 f"• សមតុល្យនៅសល់: <b>${new_bal:.2f}</b>",
                 reply_markup=main_reply_kb(),
             )
-            send_msg(
-                LOG_GROUP_ID,
+            send_channel_log(
                 f"🛒 <b>ការបញ្ជាទិញថ្មី (NEW ORDER)</b>\n"
                 f"• User ID: <code>{uid}</code> (@{uname})\n"
                 f"• វេទិកា: <b>{plat_label}</b> | {type_label}\n"
                 f"• Order ID: <code>{oid}</code>\n"
                 f"• Service: <code>{sid}</code> | ចំនួន: <b>{qty}</b>\n"
                 f"• តម្លៃ: <b>${cost:.4f}</b>\n"
-                f"• Link: {link}",
-                reply_markup=main_reply_kb(),
+                f"• Link: {link}"
             )
         except Exception as e:
             send_msg(uid, f"⚠️ មានបញ្ហា៖ <code>{e}</code>", reply_markup=main_reply_kb())
         return
 
-    # ៣. ប៊ូតុងដាក់ប្រាក់ Auto (Dynamic KHQR - USD)
     if text == BTN_DEPOSIT:
         set_state(uid, "waiting_deposit_amount", {})
         send_msg(
@@ -714,7 +746,6 @@ def handle_message(msg: dict):
         ).start()
         return
 
-    # ៤. ប៊ូតុងប្រវត្តិការទិញ
     if text == BTN_HISTORY:
         set_state(uid, None, {})
         with db_lock:
@@ -757,4 +788,5 @@ def poll_loop():
 
 
 if __name__ == "__main__":
+    threading.Thread(target=start_web_server, daemon=True).start()
     poll_loop()
