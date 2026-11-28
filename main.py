@@ -49,6 +49,7 @@ BTN_ADMIN = "👑 គ្រប់គ្រង"
 BTN_ADM_ORDERS = "📊 ការទិញទាំងអស់"
 BTN_ADM_DEPOSITS = "💰 ការដាក់ប្រាក់ទាំងអស់"
 BTN_ADM_ADDBAL = "➕ បន្ថែមលុយអតិថិជន"
+BTN_ADM_SUBBAL = "➖ ដកលុយអតិថិជន"
 
 BTN_PLAT_TIKTOK = "🎵 TikTok"
 BTN_PLAT_FACEBOOK = "📘 Facebook"
@@ -123,7 +124,6 @@ with db_lock:
         created_at TEXT
     )
     """)
-    # បន្ថែម column ថ្មីបើ database ចាស់មិនទាន់មាន
     for col in ("sender_bank TEXT DEFAULT ''", "tx_hash TEXT DEFAULT ''"):
         try:
             cursor.execute(f"ALTER TABLE deposits ADD COLUMN {col}")
@@ -141,7 +141,6 @@ def is_admin(user_id: int, username: str | None) -> bool:
 
 
 def detect_bank_name(account_id: str) -> str:
-    """បំប្លែងកូដគណនី Bakong ទៅជាឈ្មោះធនាគារ"""
     if not account_id:
         return "មិនស្គាល់ធនាគារ"
     acc_l = account_id.lower()
@@ -217,7 +216,7 @@ def _crc16_ccitt(data: str) -> str:
 def generate_dynamic_khqr_usd(amount: float, bill_number: str):
     amt_str = f"{amount:.2f}"
     now_ms = int(time.time() * 1000)
-    exp_ms = now_ms + (5 * 60 * 1000)  # 5 នាទី
+    exp_ms = now_ms + (5 * 60 * 1000)
 
     tag29_val = (
         _tlv("00", BAKONG_ACCOUNT_ID)
@@ -342,8 +341,8 @@ def admin_kb():
     return {
         "keyboard": [
             [make_btn(BTN_ADM_ORDERS, "primary"), make_btn(BTN_ADM_DEPOSITS, "success")],
-            [make_btn(BTN_ADM_ADDBAL, "primary")],
-            [make_btn(BTN_BACK_MENU, "danger")],
+            [make_btn(BTN_ADM_ADDBAL, "success"), make_btn(BTN_ADM_SUBBAL, "danger")],
+            [make_btn(BTN_BACK_MENU, "primary")],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -451,7 +450,7 @@ def set_state(user_id: int, step: str | None, temp_data: dict | None = None):
 
 def update_balance(user_id: int, delta: float):
     with db_lock:
-        cursor.execute("UPDATE users SET balance = ROUND(balance + ?, 4) WHERE user_id = ?", (delta, user_id))
+        cursor.execute("UPDATE users SET balance = MAX(0.0, ROUND(balance + ?, 4)) WHERE user_id = ?", (delta, user_id))
         conn.commit()
 
 
@@ -504,10 +503,6 @@ def find_service_by_id(sid: str):
 
 
 def check_bakong_payment(md5_hash: str, expected_amount: float):
-    """
-    ត្រឡប់ dict ព័ត៌មានប្រតិបត្តិការ (រួមទាំងឈ្មោះធនាគារអ្នកផ្ញើ) បើបង់ជោគជ័យ
-    ឬត្រឡប់ None បើមិនទាន់បង់
-    """
     try:
         res = http_post_json(
             BAKONG_CHECK_MD5_URL,
@@ -565,7 +560,7 @@ def complete_deposit(uid: int, uname: str, deposit_id: int, amount: float, tx_da
 
 
 def auto_watch_deposit(uid: int, uname: str, deposit_id: int, amount: float, md5_hash: str):
-    for _ in range(60):  # ឆែក 5 នាទី (រៀងរាល់ 5 វិនាទី)
+    for _ in range(60):
         time.sleep(5)
         with db_lock:
             cursor.execute("SELECT status FROM deposits WHERE id = ?", (deposit_id,))
@@ -763,6 +758,8 @@ def handle_message(msg: dict):
             parts = text.split()
             target_uid = int(parts[0])
             add_amt = round(float(parts[1]), 4)
+            if add_amt <= 0:
+                raise ValueError()
             ensure_user(target_uid, "")
             update_balance(target_uid, add_amt)
             new_t_bal = float(get_user(target_uid)[2])
@@ -778,6 +775,47 @@ def handle_message(msg: dict):
                     f"🎉 <b>អ្នកគ្រប់គ្រងបានបន្ថែមប្រាក់ជូនអ្នក!</b>\n"
                     f"• ចំនួនប្រាក់៖ <b>+${add_amt:.2f}</b>\n"
                     f"• សមតុល្យបច្ចុប្បន្ន៖ <b>${new_t_bal:.2f}</b>",
+                )
+            except Exception:
+                pass
+        except Exception:
+            send_msg(uid, "❌ ទម្រង់មិនត្រឹមត្រូវ! ឧទាហរណ៍៖ <code>7928688420 1.00</code>", reply_markup=admin_kb())
+        return
+
+    if adm and text == BTN_ADM_SUBBAL:
+        set_state(uid, "adm_waiting_subbal", {})
+        send_msg(
+            uid,
+            "➖ <b>ដកលុយពីអតិថិជន</b>\n"
+            "សូមផ្ញើ៖ <code>User_ID ចំនួនលុយ</code>\n"
+            "(ឧទាហរណ៍៖ <code>7928688420 1.00</code>)",
+            reply_markup=admin_kb(),
+        )
+        return
+
+    if adm and step == "adm_waiting_subbal":
+        set_state(uid, None, {})
+        try:
+            parts = text.split()
+            target_uid = int(parts[0])
+            sub_amt = round(float(parts[1]), 4)
+            if sub_amt <= 0:
+                raise ValueError()
+            ensure_user(target_uid, "")
+            update_balance(target_uid, -sub_amt)
+            new_t_bal = float(get_user(target_uid)[2])
+            send_msg(
+                uid,
+                f"✅ បានដក <b>-${sub_amt:.2f}</b> ពីគណនី <code>{target_uid}</code>\n"
+                f"• សមតុល្យនៅសល់៖ <b>${new_t_bal:.2f}</b>",
+                reply_markup=admin_kb(),
+            )
+            try:
+                send_msg(
+                    target_uid,
+                    f"⚠️ <b>អ្នកគ្រប់គ្រងបានដកប្រាក់ពីគណនីរបស់អ្នក!</b>\n"
+                    f"• ចំនួនប្រាក់៖ <b>-${sub_amt:.2f}</b>\n"
+                    f"• សមតុល្យនៅសល់៖ <b>${new_t_bal:.2f}</b>",
                 )
             except Exception:
                 pass
