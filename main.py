@@ -403,7 +403,7 @@ def send_channel_log(text: str):
         print("Channel log error:", e)
 
 
-def send_photo_url(chat_id, photo_url: str, caption: str = "", reply_markup=None):
+def send_photo_url(chat_id, photo_url: str, caption: str = "", admin_flag: bool = False):
     return tg_call(
         "sendPhoto",
         {
@@ -411,7 +411,7 @@ def send_photo_url(chat_id, photo_url: str, caption: str = "", reply_markup=None
             "photo": photo_url,
             "caption": caption,
             "parse_mode": "HTML",
-            "reply_markup": json.dumps(reply_markup if reply_markup is not None else main_reply_kb()),
+            "reply_markup": json.dumps(main_reply_kb(admin_flag)),
         },
     )
 
@@ -560,8 +560,9 @@ def complete_deposit(uid: int, uname: str, deposit_id: int, amount: float, tx_da
 
 
 def auto_watch_deposit(uid: int, uname: str, deposit_id: int, amount: float, md5_hash: str):
-    for _ in range(60):
-        time.sleep(5)
+    # ឆែកស្វ័យប្រវត្តិរៀងរាល់ 3 វិនាទី (សរុប 5 នាទី)
+    for _ in range(100):
+        time.sleep(3)
         with db_lock:
             cursor.execute("SELECT status FROM deposits WHERE id = ?", (deposit_id,))
             row = cursor.fetchone()
@@ -585,34 +586,9 @@ def handle_callback(cb: dict):
     cb_id = cb["id"]
     user = cb["from"]
     uid = user["id"]
-    uname = user.get("username") or "N/A"
     adm = is_admin(uid, user.get("username"))
     data = cb.get("data", "")
     ensure_user(uid, user.get("username"))
-
-    if data.startswith("check_dep:"):
-        dep_id = int(data.split(":", 1)[1])
-        with db_lock:
-            cursor.execute(
-                "SELECT user_id, amount, md5_hash, status FROM deposits WHERE id = ?",
-                (dep_id,),
-            )
-            row = cursor.fetchone()
-        if not row:
-            answer_cb(cb_id, "រកមិនឃើញវិក្កយបត្រនេះទេ", show_alert=True)
-            return
-        d_uid, d_amt, d_md5, d_status = row
-        if d_status == "Completed":
-            answer_cb(cb_id, "✅ វិក្កយបត្រនេះបានទូទាត់រួចហើយ!", show_alert=True)
-            return
-
-        tx_data = check_bakong_payment(d_md5, d_amt)
-        if tx_data:
-            answer_cb(cb_id, "✅ ទូទាត់ជោគជ័យ!")
-            complete_deposit(d_uid, uname, dep_id, d_amt, tx_data)
-        else:
-            answer_cb(cb_id, "⏳ មិនទាន់ឃើញប្រាក់ចូលទេ សូមរង់ចាំបន្តិចរួចចុចម្តងទៀត", show_alert=True)
-        return
 
     if data.startswith("pick_svc:"):
         sid = data.split(":", 1)[1]
@@ -1005,15 +981,10 @@ def handle_message(msg: dict):
             f"• លេខវិក្កយបត្រ៖ <code>{bill_no}</code>\n"
             f"• ស្កេនបង់រួច លុយនឹងចូលគណនី <b>ស្វ័យប្រវត្តិ (Auto)</b> ភ្លាមៗ!"
         )
-        check_btn = {
-            "inline_keyboard": [
-                [{"text": "🔄 ឆែកការទូទាត់ (Check)", "callback_data": f"check_dep:{dep_id}"}]
-            ]
-        }
         try:
-            send_photo_url(uid, qr_url, caption, reply_markup=check_btn)
+            send_photo_url(uid, qr_url, caption, admin_flag=adm)
         except Exception:
-            send_msg(uid, caption + f"\n\n<code>{khqr_str}</code>", reply_markup=check_btn)
+            send_msg(uid, caption + f"\n\n<code>{khqr_str}</code>", admin_flag=adm)
 
         threading.Thread(
             target=auto_watch_deposit,
